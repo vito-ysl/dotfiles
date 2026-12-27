@@ -148,12 +148,8 @@ bindsym $mod+Control+Down resize grow height 10 px
 # =======================
 # Barra de status
 # =======================
-bar {
-    status_command i3status
-    position top
-    font pango:JetBrainsMono Nerd Font 12
-    workspace_buttons yes
-}
+# Polybar (substitui i3status)
+exec_always --no-startup-id $HOME/.config/polybar/launch.sh
 
 exec --no-startup-id xset s off       # Desativa screensaver
 exec --no-startup-id xset -dpms       # Desativa DPMS
