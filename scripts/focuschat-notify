@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+"""
+focuschat-notify — monitora a fila de "aguardando atendimento humano" do FocusChat
+e exibe notificações persistentes (com som) somente enquanto o site estiver aberto
+no Firefox. Atendimentos automáticos (bot) são ignorados.
+
+Uso:
+  focuschat-notify            inicia o daemon (notificações na tela)
+  focuschat-notify --status   retorna status curto (usado pelo polybar)
+  focuschat-notify --check    imprime o estado atual em JSON e sai
+  focuschat-notify --focus    foca a janela do FocusChat no Firefox
+  focuschat-notify --demo     mostra uma notificação de exemplo (teste visual)
+  focuschat-notify --stop     encerra o daemon
+"""
+
+import base64
+import fcntl
+import glob
+import hashlib
+import json
+import logging
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get("FOCUSCHAT_STATE_DIR", HOME / ".local/state/focuschat-notify"))
+SESSION_FILE = STATE_DIR / "session.json"
+STATE_FILE = STATE_DIR / "state.json"
+WAITING_FILE = STATE_DIR / "waiting.json"
+LOCK_FILE = STATE_DIR / "daemon.lock"
+PID_FILE = STATE_DIR / "daemon.pid"
+LOG_FILE = STATE_DIR / "daemon.log"
+
+API_BASE = os.environ.get("FOCUSCHAT_API_BASE", "https://api.focuschat.com.br/core/v1")
+SECRET = "ivPxe8kh1qsOigiYXJ1VPBesX^25awnKif4XFZrgJ!WuBurqsZ"
+APP_URL = "https://app.focuschat.com.br/chats"
+APP_HOST = "app.focuschat.com.br"
+
+FIREFOX_STORAGE_GLOB = str(
+    HOME / ".mozilla/firefox/*/storage/default/https+++app.focuschat.com.br/ls/data.sqlite"
+)
+FIREFOX_SESSION_GLOB = str(
+    HOME / ".mozilla/firefox/*/sessionstore-backups/recovery.jsonlz4"
+)
+
+WAITING = 1  # TypeSituation.WAITING (0=AUTOMATIC/bot, 2=MANUAL, 3=FINISHED, 4=FINALIZATION, 5=OUT_OF_TIME)
+
+POLL_INTERVAL = float(os.environ.get("FOCUSCHAT_POLL_INTERVAL", "3"))
+CLOSED_CHECK_INTERVAL = 3.0
+SOUND_REPEAT_SECONDS = int(os.environ.get("FOCUSCHAT_SOUND_REPEAT", "12"))
+SOUND_MAX_EXTRA = int(os.environ.get("FOCUSCHAT_SOUND_MAX_EXTRA", "4"))
+SOUND_FILES = [
+    "/usr/share/sounds/freedesktop/stereo/dialog-information.oga",
+    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+]
+NOTIFICATION_COLORS = {
+    "background": "#1e1e2e",
+    "surface": "#313244",
+    "foreground": "#cdd6f4",
+    "muted": "#a6adc8",
+    "accent": "#89b4fa",
+    "accent2": "#94e2d5",
+    "alert": "#f38ba8",
+    "urgent": "#fab387",
+}
+
+log = logging.getLogger("focuschat")
+
+
+# ---------------------------------------------------------------------------
+# utilidades
+# ---------------------------------------------------------------------------
+
+def setup_logging(verbose: bool = False) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+    log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    if not log.handlers:
+        fh = RotatingFileHandler(LOG_FILE, maxBytes=300_000, backupCount=1, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(fh)
+        if sys.stderr.isatty():
+            sh = logging.StreamHandler()
+            sh.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+            log.addHandler(sh)
+
+
+def atomic_write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def read_json(path: Path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def load_theme_colors() -> dict:
+    colors = dict(NOTIFICATION_COLORS)
+    p = HOME / ".config/polybar/colors.ini"
+    try:
+        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith(";") or line.startswith("#") or line.startswith("["):
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k in colors and v.startswith("#") and len(v) in (7, 9):
+                    colors[k] = v[:7]
+    except Exception:
+        pass
+    return colors
+
+
+def clean_message(text: str, limit: int = 130) -> str:
+    if not text:
+        return ""
+    text = " ".join(str(text).replace("\r", " ").replace("\n", " ").split())
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# leitura do localStorage do Firefox (tokens de sessão do FocusChat)
+# ---------------------------------------------------------------------------
+
+def snappy_decompress(data: bytes) -> bytes:
+    i = 0
+    n = len(data)
+    ulen = 0
+    shift = 0
+    while True:
+        if i >= n:
+            raise ValueError("snappy: varint truncado")
+        b = data[i]
+        i += 1
+        ulen |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+        if shift > 35:
+            raise ValueError("snappy: varint inválido")
+    out = bytearray()
+    while i < n:
+        tag = data[i]
+        i += 1
+        typ = tag & 3
+        if typ == 0:
+            length = tag >> 2
+            if length < 60:
+                length += 1
+            else:
+                nb = length - 59
+                length = int.from_bytes(data[i : i + nb], "little") + 1
+                i += nb
+            out += data[i : i + length]
+            i += length
+        elif typ == 1:
+            length = ((tag >> 2) & 7) + 4
+            off = ((tag & 0xE0) << 3) | data[i]
+            i += 1
+            if off == 0 or off > len(out):
+                raise ValueError("snappy: offset inválido")
+            for _ in range(length):
+                out.append(out[-off])
+        elif typ == 2:
+            length = (tag >> 2) + 1
+            off = int.from_bytes(data[i : i + 2], "little")
+            i += 2
+            if off == 0 or off > len(out):
+                raise ValueError("snappy: offset inválido")
+            for _ in range(length):
+                out.append(out[-off])
+        else:
+            length = (tag >> 2) + 1
+            off = int.from_bytes(data[i : i + 4], "little")
+            i += 4
+            if off == 0 or off > len(out):
+                raise ValueError("snappy: offset inválido")
+            for _ in range(length):
+                out.append(out[-off])
+    if len(out) != ulen:
+        raise ValueError("snappy: tamanho divergente")
+    return bytes(out)
+
+
+def read_firefox_tokens() -> dict:
+    tokens = {}
+    for db_path in glob.glob(FIREFOX_STORAGE_GLOB):
+        tmpdir = tempfile.mkdtemp(prefix="focuschat-ls-")
+        try:
+            dst = Path(tmpdir) / "data.sqlite"
+            shutil.copy2(db_path, dst)
+            for suffix in ("-wal", "-shm"):
+                src = db_path + suffix
+                if os.path.exists(src):
+                    shutil.copy2(src, str(dst) + suffix)
+            con = sqlite3.connect(f"file:{dst}?mode=ro", uri=True, timeout=2)
+            try:
+                for key in ("zaptop_access-token", "zaptop_refresh-token"):
+                    row = con.execute(
+                        "select compression_type, value from data where key = ?", (key,)
+                    ).fetchone()
+                    if not row:
+                        continue
+                    comp, blob = row
+                    if blob is None:
+                        continue
+                    raw = snappy_decompress(bytes(blob)) if comp == 1 else bytes(blob)
+                    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                        txt = raw.decode("utf-16", errors="replace").strip("\x00")
+                    else:
+                        txt = raw.decode("utf-8", errors="replace").strip("\x00")
+                    if txt:
+                        tokens[key] = txt
+            finally:
+                con.close()
+        except Exception as exc:
+            log.debug("não consegui ler localStorage (%s): %s", db_path, exc)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return {
+        "access": tokens.get("zaptop_access-token"),
+        "refresh": tokens.get("zaptop_refresh-token"),
+    }
+
+
+def b64url_decode(segment: str) -> bytes:
+    segment += "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment.encode())
+
+
+def jwt_exp(token: str) -> int:
+    try:
+        payload = json.loads(b64url_decode(token.split(".")[1]))
+        return int(payload.get("exp", 0))
+    except Exception:
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# API FocusChat
+# ---------------------------------------------------------------------------
+
+def make_secret_token(token: str, method: str, endpoint: str, data) -> str:
+    payload = {
+        "requestData": {
+            "endpoint": endpoint if endpoint.startswith("/") else "/" + endpoint,
+            "method": method.lower(),
+            "data": json.loads(data) if isinstance(data, str) else (data if data is not None else {}),
+        },
+        "authenticationData": {"token": token},
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + SECRET
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str = ""):
+        super().__init__(message or f"HTTP {status}")
+        self.status = status
+
+
+def api_post(path: str, body: dict, token: str, timeout: float = 12.0) -> dict:
+    raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json",
+        "X-SECRET-TOKEN": make_secret_token(token or "", "post", path, body),
+        "Origin": "https://app.focuschat.com.br",
+        "Referer": "https://app.focuschat.com.br/",
+    }
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(
+        API_BASE + path, data=raw.encode("utf-8"), headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            content = resp.read().decode("utf-8", errors="replace")
+            return json.loads(content) if content else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise ApiError(exc.code, detail) from exc
+    except urllib.error.URLError as exc:
+        raise ApiError(0, str(exc.reason)) from exc
+    except TimeoutError as exc:
+        raise ApiError(0, "timeout") from exc
+
+
+class Auth:
+    def __init__(self):
+        self.access = None
+        self.refresh = None
+        cached = read_json(SESSION_FILE, {}) or {}
+        self.access = cached.get("access")
+        self.refresh = cached.get("refresh")
+        self.ls_last_read = 0.0
+
+    def _save(self):
+        atomic_write_json(SESSION_FILE, {"access": self.access, "refresh": self.refresh})
+
+    def _read_ls(self, force=False):
+        now = time.time()
+        if force or now - self.ls_last_read > 30:
+            self.ls_last_read = now
+            toks = read_firefox_tokens()
+            changed = False
+            if toks.get("refresh") and toks["refresh"] != self.refresh:
+                self.refresh = toks["refresh"]
+                changed = True
+            if toks.get("access") and jwt_exp(toks["access"]) > time.time() + 20:
+                if toks["access"] != self.access:
+                    self.access = toks["access"]
+                    changed = True
+            if changed:
+                self._save()
+
+    def _refresh(self) -> bool:
+        if not self.refresh:
+            return False
+        body = {"Token": self.refresh}
+        try:
+            data = api_post("/users/auth", body, token="")
+        except ApiError as exc:
+            log.warning("falha ao renovar token do FocusChat (HTTP %s)", exc.status)
+            self.access = None
+            return False
+        new_token = data.get("AccessToken") if isinstance(data, dict) else None
+        if new_token:
+            self.access = new_token
+            self._save()
+            log.info("token de acesso renovado")
+            return True
+        return False
+
+    def get_access(self, force_ls: bool = False, force_refresh: bool = False) -> str | None:
+        self._read_ls(force=force_ls)
+        if not force_refresh and self.access and jwt_exp(self.access) > time.time() + 20:
+            return self.access
+        if self._refresh():
+            return self.access
+        # talvez o navegador tenha atualizado o token enquanto isso
+        self._read_ls(force=True)
+        if self.access and jwt_exp(self.access) > time.time() + 20:
+            return self.access
+        return None
+
+
+def fetch_waiting_chats(token: str) -> list:
+    chats = []
+    seen_ids = set()
+    page = 1
+    while page <= 20:
+        data = api_post("/attendance/list", {"PageNumber": page, "Type": "WAITING"}, token)
+        batch = data.get("Chats") or []
+        for c in batch:
+            cid = str(c.get("atendimentoId") or "")
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                chats.append(c)
+        if page == 1:
+            for c in data.get("PinnedChats") or []:
+                cid = str(c.get("atendimentoId") or "")
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    chats.append(c)
+        if len(batch) < 500:
+            break
+        page += 1
+    return [c for c in chats if _situacao(c) == WAITING]
+
+
+def _situacao(chat: dict):
+    try:
+        return int(chat.get("situacao"))
+    except Exception:
+        return None
+
+
+def normalize_chat(c: dict) -> dict:
+    contato = c.get("contato") or {}
+    setor = c.get("setor") or {}
+    canal = c.get("canal") or {}
+    um = c.get("ultimaMensagem") or {}
+    try:
+        msg_unix = int(um.get("utcDhMensagemUnixTime") or c.get("utcDhUltimaMensagemUnixTime") or 0)
+    except Exception:
+        msg_unix = 0
+    try:
+        tempo = float(c.get("tempoAguardando") or 0)
+    except Exception:
+        tempo = 0.0
+    return {
+        "id": str(c.get("atendimentoId") or ""),
+        "protocolo": str(c.get("protocolo") or ""),
+        "contato": str(contato.get("nome") or contato.get("numero") or "Contato"),
+        "telefone": str(contato.get("nomeSecundario") or contato.get("numero") or ""),
+        "setor": str(setor.get("nome") or ""),
+        "canal": str(canal.get("descricao") or canal.get("identificador") or ""),
+        "texto": clean_message(um.get("texto") or ""),
+        "msg_unix": msg_unix,
+        "tempoAguardando": tempo,
+        "situacao": _situacao(c),
+    }
+
+
+# ---------------------------------------------------------------------------
+# deteccao do site aberto no Firefox
+# ---------------------------------------------------------------------------
+
+def lz4_block_decompress(data: bytes) -> bytes:
+    i = 0
+    n = len(data)
+    out = bytearray()
+    while i < n:
+        token = data[i]
+        i += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = data[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        out += data[i : i + lit]
+        i += lit
+        if i >= n:
+            break
+        off = data[i] | (data[i + 1] << 8)
+        i += 2
+        mlen = (token & 15) + 4
+        if (token & 15) == 15:
+            while True:
+                b = data[i]
+                i += 1
+                mlen += b
+                if b != 255:
+                    break
+        if off == 0 or off > len(out):
+            raise ValueError("lz4: offset inválido")
+        for _ in range(mlen):
+            out.append(out[-off])
+    return bytes(out)
+
+
+def _has_focuschat_tab(obj) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("_closedTabs", "_closedWindows", "_lastSessionState", "closedTabs"):
+                continue
+            if k in ("url", "userTypedValue") and isinstance(v, str):
+                if APP_HOST in v.lower():
+                    return True
+            if _has_focuschat_tab(v):
+                return True
+    elif isinstance(obj, list):
+        for v in obj:
+            if _has_focuschat_tab(v):
+                return True
+    return False
+
+
+_SESSION_CACHE: dict[str, tuple[float, int, bool]] = {}
+
+
+def focuschat_tab_open() -> bool:
+    for path in glob.glob(FIREFOX_SESSION_GLOB):
+        try:
+            st = os.stat(path)
+            cached = _SESSION_CACHE.get(path)
+            if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+                if cached[2]:
+                    return True
+                continue
+            raw = Path(path).read_bytes()
+            if raw[:8] != b"mozLz40\x00":
+                continue
+            data = json.loads(lz4_block_decompress(raw[12:]))
+            has_tab = _has_focuschat_tab(data.get("windows", []))
+            _SESSION_CACHE[path] = (st.st_mtime, st.st_size, has_tab)
+            if has_tab:
+                return True
+        except Exception as exc:
+            log.debug("falha ao ler sessionstore %s: %s", path, exc)
+    # fallback: título de janela do Firefox
+    try:
+        out = subprocess.run(
+            ["wmctrl", "-l"], capture_output=True, text=True, timeout=2
+        ).stdout
+        for line in out.splitlines():
+            low = line.lower()
+            if "focuschat" in low or "focus chat" in low:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def focus_focuschat() -> bool:
+    try:
+        out = subprocess.run(
+            ["wmctrl", "-l"], capture_output=True, text=True, timeout=2
+        ).stdout
+        for line in out.splitlines():
+            low = line.lower()
+            if "focuschat" in low or "focus chat" in low:
+                wid = line.split()[0]
+                subprocess.run(["wmctrl", "-i", "-a", wid], timeout=2)
+                return True
+        for cls in ("Navigator.firefox", "firefox"):
+            r = subprocess.run(["wmctrl", "-x", "-a", cls], timeout=2)
+            if r.returncode == 0:
+                return True
+    except Exception as exc:
+        log.debug("falha ao focar Firefox: %s", exc)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# estado persistente
+# ---------------------------------------------------------------------------
+
+class Store:
+    """Guarda ids já confirmados (dispensados/abertos) e o snapshot da fila."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        state = read_json(STATE_FILE, {}) or {}
+        self.acked = {}
+        raw_acked = state.get("acked") if isinstance(state, dict) else None
+        if isinstance(raw_acked, dict):
+            self.acked = {str(k): float(v) for k, v in raw_acked.items() if k}
+        self.last_status = {}
+
+    def _save(self):
+        atomic_write_json(STATE_FILE, {"acked": self.acked})
+
+    def apply_waiting(self, chats: list) -> tuple[list, list]:
+        """Retorna (chats não confirmados, ids novos que precisam alertar)."""
+        with self.lock:
+            ids = {c["id"] for c in chats if c.get("id")}
+            # se saiu da fila, pode alertar de novo se voltar
+            gone = [k for k in self.acked if k not in ids]
+            for cid in gone:
+                self.acked.pop(cid, None)
+            if gone:
+                self._save()
+            unacked = [c for c in chats if c.get("id") and c["id"] not in self.acked]
+            new_ids = [c["id"] for c in unacked if c["id"] not in self.last_status.get("shown", set())]
+            self.last_status["shown"] = {c["id"] for c in unacked}
+            return unacked, new_ids
+
+    def ack(self, cid: str):
+        with self.lock:
+            self.acked[str(cid)] = time.time()
+            self._save()
+
+    def reset_shown(self):
+        with self.lock:
+            self.last_status["shown"] = set()
+
+    def write_waiting(self, chats: list, is_open: bool, logged_in: bool = True):
+        with self.lock:
+            existing = read_json(WAITING_FILE, {}) or {}
+            data = {
+                "open": bool(is_open),
+                "logged_in": bool(logged_in),
+                "updated": time.time(),
+                "count": len(chats),
+                "chats": chats,
+            }
+            # evita regravar se nada mudou (mantém mtime estável)
+            if (
+                existing.get("open") == data["open"]
+                and existing.get("logged_in") == data["logged_in"]
+                and existing.get("count") == data["count"]
+                and existing.get("chats") == data["chats"]
+            ):
+                return
+            atomic_write_json(WAITING_FILE, data)
+
+    def clear_waiting(self):
+        with self.lock:
+            existing = read_json(WAITING_FILE, {}) or {}
+            if existing.get("count") == 0 and existing.get("open") is False and existing.get("chats") == []:
+                return
+            atomic_write_json(
+                WAITING_FILE,
+                {"open": False, "logged_in": False, "updated": time.time(), "count": 0, "chats": []},
+            )
+            self.last_status["shown"] = set()
+
+
+# ---------------------------------------------------------------------------
+# notificações (GTK3)
+# ---------------------------------------------------------------------------
+
+def play_chime():
+    files = [f for f in SOUND_FILES if os.path.exists(f)]
+    if not files:
+        return
+    sound = files[0]
+
+    def _run():
+        for i in range(2):
+            try:
+                subprocess.run(
+                    ["paplay", sound],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+            except Exception:
+                break
+            if i == 0:
+                time.sleep(0.22)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+class NotifyUI:
+    WIDTH = 390
+    MARGIN_X = 16
+    MARGIN_TOP = 44
+
+    def __init__(self, on_ack=None, on_open=None, demo=False):
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("Pango", "1.0")
+        from gi.repository import Gdk, GLib, Gtk, Pango
+
+        self.Gtk = Gtk
+        self.Gdk = Gdk
+        self.GLib = GLib
+        self.Pango = Pango
+        self.on_ack = on_ack
+        self.on_open = on_open
+        self.demo = demo
+        self.items = []
+        self.new_ids = set()
+        self._signature = None
+        self._css_provider = None
+        self._last_css = None
+        self._sound_source = None
+        self._sound_extra = 0
+        self._last_pos = None
+        self._placing = False
+
+        GLib.set_prgname("focuschat-notify")
+        Gdk.set_program_class("FocusChatNotify")
+
+        self.window = Gtk.Window(title="FocusChat")
+        self.window.set_decorated(False)
+        self.window.set_resizable(False)
+        self.window.set_skip_taskbar_hint(True)
+        self.window.set_skip_pager_hint(True)
+        self.window.set_accept_focus(False)
+        self.window.set_keep_above(True)
+        try:
+            self.window.set_focus_on_map(False)
+        except Exception:
+            pass
+        self.window.set_app_paintable(False)
+        self.window.get_style_context().add_class("fcn-window")
+        self.window.connect("delete-event", self._on_delete)
+        self.window.connect("size-allocate", self._on_allocate)
+
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.root.get_style_context().add_class("fcn-root")
+        self.root.set_size_request(self.WIDTH, -1)
+        self.window.add(self.root)
+
+        self._apply_theme()
+        self.window.realize()
+
+    def _on_delete(self, *_):
+        # fechar pelo WM apenas esconde (não encerra o daemon)
+        self.window.hide()
+        return True
+
+    def _on_allocate(self, *_):
+        if not self.window.get_visible() or self._placing:
+            return
+        self._placing = True
+
+        def _later():
+            self._placing = False
+            self._reposition()
+            return False
+
+        self.GLib.timeout_add(30, _later)
+
+    def _apply_theme(self):
+        colors = load_theme_colors()
+        c = colors
+        css = f"""
+        window.fcn-window {{
+            background-color: {c['background']};
+            border-width: 1px;
+            border-style: solid;
+            border-color: {c['muted']};
+            border-radius: 10px;
+        }}
+        .fcn-root {{ padding: 5px; }}
+        .fcn-card {{
+            background-color: {c['surface']};
+            border-left-width: 4px;
+            border-left-style: solid;
+            border-left-color: {c['alert']};
+            border-radius: 7px;
+            padding: 11px 13px 10px 12px;
+            margin: 4px 3px;
+        }}
+        .fcn-header-title {{
+            color: {c['urgent']};
+            font-weight: 700;
+            font-size: 13px;
+        }}
+        .fcn-bell {{ color: {c['alert']}; font-size: 17px; }}
+        .fcn-contact {{
+            color: {c['foreground']};
+            font-weight: 700;
+            font-size: 15px;
+        }}
+        .fcn-phone {{ color: {c['muted']}; font-size: 10px; }}
+        .fcn-meta {{ color: {c['muted']}; font-size: 10px; }}
+        .fcn-msg {{
+            color: {c['foreground']};
+            font-size: 10px;
+            font-style: italic;
+        }}
+        .fcn-time {{ color: {c['accent2']}; font-size: 10px; }}
+        .fcn-btn-open {{
+            background-color: {c['accent']};
+            background-image: none;
+            color: {c['background']};
+            border-style: none;
+            border-radius: 6px;
+            box-shadow: none;
+            text-shadow: none;
+            padding: 5px 11px;
+            font-weight: 700;
+            font-size: 10px;
+        }}
+        .fcn-btn-open:hover {{ background-color: {c['accent2']}; }}
+        .fcn-btn-dismiss {{
+            background-color: transparent;
+            background-image: none;
+            color: {c['muted']};
+            border-width: 1px;
+            border-style: solid;
+            border-color: {c['muted']};
+            border-radius: 6px;
+            box-shadow: none;
+            text-shadow: none;
+            padding: 4px 10px;
+            font-size: 10px;
+        }}
+        .fcn-btn-dismiss:hover {{ color: {c['foreground']}; border-color: {c['foreground']}; }}
+        """
+        if css == self._last_css:
+            return
+        self._last_css = css
+        provider = self.Gtk.CssProvider()
+        provider.load_from_data(css.encode("utf-8"))
+        screen = self.Gdk.Screen.get_default()
+        if screen and self._css_provider is not None:
+            self.Gtk.StyleContext.remove_provider_for_screen(screen, self._css_provider)
+        if screen:
+            self.Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, self.Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        self._css_provider = provider
+
+    def _reposition(self):
+        try:
+            display = self.Gdk.Display.get_default()
+            monitor = display.get_primary_monitor() or display.get_monitor(0)
+            geo = monitor.get_geometry()
+            width, height = self.window.get_size()
+            x = geo.x + geo.width - width - self.MARGIN_X
+            y = geo.y + self.MARGIN_TOP
+            pos = (x, y)
+            if pos != self._last_pos:
+                self.window.move(x, y)
+                self._last_pos = pos
+        except Exception as exc:
+            log.debug("reposicionar popup falhou: %s", exc)
+
+    def _format_time(self, item):
+        now = time.time()
+        unix = item.get("msg_unix") or 0
+        if unix and now - 86400 < unix <= now + 300:
+            return "Na fila desde " + time.strftime("%H:%M", time.localtime(unix))
+        tempo = item.get("tempoAguardando") or 0
+        if tempo > 0:
+            if tempo < 60:
+                return f"Na fila há {int(tempo)} min"
+            return f"Na fila há {tempo/60:.0f} h"
+        return "Aguardando atendimento humano"
+
+    def _make_card(self, item):
+        Gtk = self.Gtk
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        card.get_style_context().add_class("fcn-card")
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bell = Gtk.Label(label="󰂚")
+        bell.get_style_context().add_class("fcn-bell")
+        title = Gtk.Label(label="Novo atendimento aguardando")
+        title.get_style_context().add_class("fcn-header-title")
+        title.set_xalign(0)
+        header.pack_start(bell, False, False, 0)
+        header.pack_start(title, True, True, 0)
+        card.pack_start(header, False, False, 0)
+
+        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        contact = Gtk.Label(label=item.get("contato") or "Contato")
+        contact.get_style_context().add_class("fcn-contact")
+        contact.set_xalign(0)
+        contact.set_ellipsize(self.Pango.EllipsizeMode.END)
+        contact.set_max_width_chars(24)
+        line.pack_start(contact, False, False, 0)
+        if item.get("telefone"):
+            phone = Gtk.Label(label=item["telefone"])
+            phone.get_style_context().add_class("fcn-phone")
+            phone.set_xalign(1)
+            line.pack_end(phone, False, False, 0)
+        card.pack_start(line, False, False, 0)
+
+        meta_bits = []
+        if item.get("setor"):
+            meta_bits.append("Setor: " + item["setor"])
+        if item.get("canal"):
+            meta_bits.append("Canal: " + item["canal"])
+        if item.get("protocolo"):
+            meta_bits.append("Protocolo: " + item["protocolo"])
+        if meta_bits:
+            meta = Gtk.Label(label="  •  ".join(meta_bits))
+            meta.get_style_context().add_class("fcn-meta")
+            meta.set_xalign(0)
+            meta.set_line_wrap(True)
+            meta.set_max_width_chars(52)
+            card.pack_start(meta, False, False, 0)
+
+        tlabel = Gtk.Label(label=self._format_time(item))
+        tlabel.get_style_context().add_class("fcn-time")
+        tlabel.set_xalign(0)
+        card.pack_start(tlabel, False, False, 0)
+
+        if item.get("texto"):
+            msg = Gtk.Label(label="“" + item["texto"] + "”")
+            msg.get_style_context().add_class("fcn-msg")
+            msg.set_xalign(0)
+            msg.set_line_wrap(True)
+            msg.set_line_wrap_mode(self.Pango.WrapMode.WORD_CHAR)
+            msg.set_max_width_chars(54)
+            card.pack_start(msg, False, False, 0)
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        actions.set_halign(Gtk.Align.END)
+        dismiss = Gtk.Button(label="Dispensar")
+        dismiss.get_style_context().add_class("fcn-btn-dismiss")
+        dismiss.set_can_focus(False)
+        dismiss.connect("clicked", lambda *_: self._click_dismiss(item["id"]))
+        openbtn = Gtk.Button(label="Abrir FocusChat")
+        openbtn.get_style_context().add_class("fcn-btn-open")
+        openbtn.set_can_focus(False)
+        openbtn.connect("clicked", lambda *_: self._click_open(item["id"]))
+        actions.pack_start(dismiss, False, False, 0)
+        actions.pack_start(openbtn, False, False, 0)
+        card.pack_end(actions, False, False, 0)
+        return card
+
+    def _click_dismiss(self, cid):
+        self._remove_local(cid)
+        if self.on_ack:
+            self.on_ack(cid)
+
+    def _click_open(self, cid):
+        focus_focuschat()
+        self._remove_local(cid)
+        if self.on_open:
+            self.on_open(cid)
+
+    def _remove_local(self, cid):
+        self.items = [i for i in self.items if i.get("id") != cid]
+        self._rebuild()
+        if not self.items:
+            self.window.hide()
+
+    def _stop_sound_timer(self):
+        if self._sound_source is not None:
+            try:
+                self.GLib.source_remove(self._sound_source)
+            except Exception:
+                pass
+            self._sound_source = None
+
+    def _repeat_sound(self):
+        if not self.items or self._sound_extra >= SOUND_MAX_EXTRA:
+            self._sound_source = None
+            return False
+        self._sound_extra += 1
+        play_chime()
+        return True
+
+    def _start_sound(self):
+        self._stop_sound_timer()
+        self._sound_extra = 0
+        play_chime()
+        if SOUND_REPEAT_SECONDS > 0 and SOUND_MAX_EXTRA > 0:
+            self._sound_source = self.GLib.timeout_add_seconds(
+                SOUND_REPEAT_SECONDS, self._repeat_sound
+            )
+
+    def update(self, items: list, new_ids: list | None = None, alert: bool = False):
+        """Chamado da thread de polling; agenda atualização na thread GTK."""
+        items = list(items or [])
+        new_ids = set(new_ids or [])
+        self.GLib.idle_add(self._update_gtk, items, new_ids, alert)
+
+    def _update_gtk(self, items, new_ids, alert):
+        self._apply_theme()
+        self.items = items
+        if new_ids:
+            self.new_ids |= new_ids
+        changed = items != getattr(self, "_last_items", None)
+        self._last_items = [dict(i) for i in items]
+        if changed:
+            self._rebuild()
+        if items:
+            if not self.window.get_visible():
+                self.window.show_all()
+                self._last_pos = None
+                self._reposition()
+                self.GLib.timeout_add(80, self._delayed_reposition)
+            if alert and new_ids:
+                self._start_sound()
+        else:
+            self._stop_sound_timer()
+            if self.window.get_visible():
+                self.window.hide()
+        return False
+
+    def _delayed_reposition(self):
+        self._reposition()
+        return False
+
+    def _rebuild(self):
+        Gtk = self.Gtk
+        for child in self.root.get_children():
+            self.root.remove(child)
+        for item in self.items:
+            self.root.pack_start(self._make_card(item), False, False, 0)
+        self.root.show_all()
+        if self.items:
+            self.root.queue_resize()
+
+    def clear(self):
+        self.GLib.idle_add(self._clear_gtk)
+
+    def _clear_gtk(self):
+        self._last_items = []
+        self.items = []
+        self._rebuild()
+        self._stop_sound_timer()
+        if self.window.get_visible():
+            self.window.hide()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# daemon
+# ---------------------------------------------------------------------------
+
+def worker_loop(stop_event, ui, store, auth):
+    last_open = False
+    last_log_state = None
+    while not stop_event.is_set():
+        try:
+            is_open = focuschat_tab_open()
+            if is_open:
+                if not last_open:
+                    log.info("FocusChat aberto no Firefox; monitorando fila de atendimento humano")
+                    auth.get_access(force_ls=True)
+                token = auth.get_access()
+                if not token:
+                    log.warning("FocusChat aberto, mas não há sessão válida (faça login no site)")
+                    store.clear_waiting()
+                    ui.clear()
+                    delay = POLL_INTERVAL
+                else:
+                    try:
+                        chats = fetch_waiting_chats(token)
+                    except ApiError as exc:
+                        if exc.status == 401:
+                            log.info("token expirado (401); renovando")
+                            token = auth.get_access(force_refresh=True)
+                            if token:
+                                chats = fetch_waiting_chats(token)
+                            else:
+                                raise exc
+                        else:
+                            raise exc
+                    waiting = [normalize_chat(c) for c in chats if c.get("atendimentoId")]
+                    unacked, new_ids = store.apply_waiting(waiting)
+                    # a fila no polybar/status mostra todos (inclusive já confirmados no popup)
+                    store.write_waiting(waiting, is_open=True, logged_in=True)
+                    # ui deve mostrar todos os não confirmados (mesmo que já mostrados)
+                    ui.update(unacked, new_ids=new_ids, alert=bool(new_ids))
+                    state_sig = (tuple(c["id"] for c in waiting), tuple(c["id"] for c in unacked))
+                    if state_sig != last_log_state:
+                        log.info(
+                            "fila aguardando: %d (não confirmados: %d, novos: %d)",
+                            len(waiting), len(unacked), len(new_ids),
+                        )
+                        last_log_state = state_sig
+                    delay = POLL_INTERVAL
+                last_open = True
+            else:
+                if last_open:
+                    log.info("FocusChat não está aberto; pausando monitoramento")
+                elif last_log_state is None:
+                    log.info("aguardando o FocusChat ser aberto no Firefox…")
+                    last_log_state = ()
+                store.clear_waiting()
+                ui.clear()
+                last_open = False
+                delay = CLOSED_CHECK_INTERVAL
+        except ApiError as exc:
+            if exc.status == 401:
+                log.warning("não autenticado no FocusChat (faça login no site)")
+            else:
+                log.warning("erro na API do FocusChat (HTTP %s): %s", exc.status, exc)
+            delay = POLL_INTERVAL
+        except Exception as exc:
+            log.exception("erro inesperado no monitoramento: %s", exc)
+            delay = POLL_INTERVAL
+        stop_event.wait(delay)
+
+
+def run_daemon():
+    setup_logging(verbose=bool(os.environ.get("FOCUSCHAT_VERBOSE")))
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.info("já existe um focuschat-notify rodando; ignorando nova instância")
+        return 0
+    lock_fd.write(str(os.getpid()))
+    lock_fd.flush()
+    try:
+        PID_FILE.write_text(str(os.getpid()))
+    except Exception:
+        pass
+
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib
+
+    store = Store()
+    auth = Auth()
+    stop_event = threading.Event()
+
+    def handle_ack(cid):
+        store.ack(cid)
+        log.info("notificação confirmada pelo usuário: %s", cid)
+
+    ui = NotifyUI(on_ack=handle_ack, on_open=handle_ack)
+
+    def handle_sig(*_):
+        stop_event.set()
+        GLib.idle_add(gtk_main.quit)
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    worker = threading.Thread(
+        target=worker_loop, args=(stop_event, ui, store, auth), daemon=True
+    )
+    worker.start()
+    gtk_main = GLib.MainLoop()
+    try:
+        gtk_main.run()
+    finally:
+        stop_event.set()
+        try:
+            PID_FILE.unlink()
+        except Exception:
+            pass
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fd.close()
+    return 0
+
+
+def run_demo():
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib
+
+    now = int(time.time())
+    sample = [
+        {
+            "id": "demo-1",
+            "protocolo": "26122852373",
+            "contato": "Maria Silva",
+            "telefone": "+55 (32) 99999-0000",
+            "setor": "Financeiro",
+            "canal": "WhatsApp Principal",
+            "texto": "Olá, preciso de ajuda com o pagamento do meu pedido, podem me atender?",
+            "msg_unix": now - 120,
+            "tempoAguardando": 2.0,
+            "situacao": 1,
+        }
+    ]
+    ui = NotifyUI(demo=True)
+    ui.update(sample, new_ids=["demo-1"], alert=True)
+    loop = GLib.MainLoop()
+    ui.window.connect("destroy", lambda *_: loop.quit())
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_status():
+    data = read_json(WAITING_FILE, {}) or {}
+    count = int(data.get("count") or 0)
+    colors = load_theme_colors()
+    if data.get("open") and count > 0:
+        # sino em destaque com a quantidade de atendimentos humanos aguardando
+        print(f"%{{F{colors['alert']}}}󰂚 {count}%{{F-}}")
+    else:
+        # sino discreto quando não há ninguém na fila (mantém o layout estável)
+        print(f"%{{F{colors['muted']}}}󰂚%{{F-}}")
+    return 0
+
+
+def cmd_check():
+    setup_logging()
+    is_open = focuschat_tab_open()
+    auth = Auth()
+    result = {"open": is_open, "logged_in": False, "waiting": []}
+    if is_open:
+        token = auth.get_access(force_ls=True)
+        if token:
+            result["logged_in"] = True
+            try:
+                waiting = fetch_waiting_chats(token)
+                result["waiting"] = [normalize_chat(c) for c in waiting]
+            except ApiError as exc:
+                if exc.status == 401:
+                    token = auth.get_access(force_refresh=True)
+                    if token:
+                        waiting = fetch_waiting_chats(token)
+                        result["waiting"] = [normalize_chat(c) for c in waiting]
+                else:
+                    result["error"] = f"HTTP {exc.status}"
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_focus():
+    return 0 if focus_focuschat() else 1
+
+
+def cmd_stop():
+    pid = None
+    try:
+        pid = int((PID_FILE.read_text() or "").strip())
+    except Exception:
+        data = ""
+        try:
+            with open(LOCK_FILE, "rb") as f:
+                # arquivo pode conter pid via write (sem truncar)
+                data = f.read().strip().decode("ascii", "ignore")
+            pid = int(data)
+        except Exception:
+            pass
+    if not pid:
+        print("focuschat-notify não está rodando")
+        return 1
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(f"focuschat-notify encerrado (pid {pid})")
+        return 0
+    except ProcessLookupError:
+        print("processo não encontrado; removendo pid antigo")
+        try:
+            PID_FILE.unlink()
+        except Exception:
+            pass
+        return 1
+    except Exception as exc:
+        print("erro ao encerrar:", exc)
+        return 1
+
+
+def main(argv):
+    args = set(argv[1:])
+    if "--help" in args or "-h" in args:
+        print(__doc__)
+        return 0
+    if "--status" in args:
+        return cmd_status()
+    if "--check" in args:
+        return cmd_check()
+    if "--focus" in args:
+        return cmd_focus()
+    if "--demo" in args:
+        return run_demo()
+    if "--stop" in args:
+        return cmd_stop()
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

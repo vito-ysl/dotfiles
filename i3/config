@@ -18,7 +18,12 @@ exec --no-startup-id dex --autostart --environment i3
 #exec --no-startup-id xss-lock --transfer-sleep-lock -- i3lock --nofork
 exec --no-startup-id nm-applet
 exec --no-startup-id flameshot 
-exec --no-startup-id feh --bg-center $HOME/.config/wallpaper/wall.jpg 
+# oculta o ícone/indicador de teclado do IBus na bandeja
+exec --no-startup-id gsettings set org.freedesktop.ibus.panel show-icon-on-systray false
+# restaura o último tema e wallpaper escolhidos (rice-theme)
+exec --no-startup-id $HOME/dotfiles/scripts/rice-theme restore
+# monitora a fila do FocusChat (atendimentos humanos aguardando) e notifica na tela
+exec --no-startup-id $HOME/dotfiles/scripts/focuschat-notify
 
 
 # =======================
@@ -48,20 +53,25 @@ bindsym $mod+g exec gimp
 # Screenshot
 bindsym Print exec flameshot gui
 
+# Seletor de temas / wallpapers (rofi)
+bindsym $mod+Shift+w exec --no-startup-id $HOME/dotfiles/scripts/rice-theme-menu
+
 
 # =======================
 # Janela / Estética
 # =======================
 
 # Ocultar borda com título
-for_window [class="^.*"] border pixel 1
+for_window [class="^.*"] border pixel 2
 
-# Cor da borda da janela ativa (verde WhatsApp)
-#client.focused #25D366 #25D366 #25D366 #25D366 #25D366
+# Janela de notificação do FocusChat: flutuante, fixa em todos os workspaces e sem roubar foco
+for_window [class="FocusChatNotify"] floating enable
+for_window [class="FocusChatNotify"] border pixel 0
+for_window [class="FocusChatNotify"] no_focus
+for_window [class="FocusChatNotify"] sticky enable
 
-client.focused          #005f00 #005f00 #F8F8F2 #005f00 #005f00
-client.focused_inactive #003f00 #003f00 #F8F8F2 #002200 #002200
-client.unfocused        #003f00 #003f00 #F8F8F2 #002200 #002200
+# Cores das janelas geradas pelo tema atual (rice-theme)
+include ~/.config/i3/colors.conf
 
 # Mostrar/esconder barra
 
@@ -75,7 +85,7 @@ bindsym $mod+Return exec alacritty
 bindsym $mod+q kill
 
 # Menu apps (padrão dmenu)
-bindsym $mod+d exec --no-startup-id dmenu_run
+bindsym $mod+d exec --no-startup-id rofi -show drun
 
 
 # Aumentar volume

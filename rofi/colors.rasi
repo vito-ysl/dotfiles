@@ -1,0 +1,11 @@
+/* Gerado automaticamente por rice-theme — tema: Everforest */
+* {
+    bg: #2e383c;
+    bg-alt: #374145;
+    fg: #d3c6aa;
+    muted: #859289;
+    accent: #a7c080;
+    accent2: #83c092;
+    alert: #e67e80;
+    urgent: #dbbc7f;
+}

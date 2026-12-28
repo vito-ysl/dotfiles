@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# ============================================================
+#  rice-theme — troca de tema (cores + wallpaper) do rice
+# ------------------------------------------------------------
+#  Temas ficam em:      ~/dotfiles/themes/<slug>/theme.env
+#  Wallpapers ficam em: ~/dotfiles/themes/<slug>/wallpapers/
+#  (basta colocar/remover imagens .jpg .jpeg .png .webp .gif)
+#
+#  Uso:
+#    rice-theme apply <tema>     aplica tema e troca o wallpaper
+#    rice-theme restore          restaura o último tema/wallpaper (login)
+#    rice-theme next             próximo wallpaper do tema atual
+#    rice-theme random           wallpaper aleatório do tema atual
+#    rice-theme set-wallpaper <caminho>
+#    rice-theme list             lista os temas
+#    rice-theme current          mostra o tema atual
+# ============================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+THEMES_DIR="$REPO/themes"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rice-theme"
+THEME_FILE="$STATE_DIR/theme"
+WALLPAPER_FILE="$STATE_DIR/wallpaper"
+DEFAULT_THEME="tokyo-night"
+
+mkdir -p "$STATE_DIR" "$REPO/polybar" "$REPO/i3" "$REPO/rofi" "$REPO/alacritty"
+
+die() { echo "rice-theme: $*" >&2; exit 1; }
+
+list_themes() {
+    local d
+    for d in "$THEMES_DIR"/*/; do
+        [ -f "$d/theme.env" ] || continue
+        basename "$d"
+    done | sort
+}
+
+theme_exists() {
+    [ -n "${1:-}" ] && [ -f "$THEMES_DIR/$1/theme.env" ]
+}
+
+current_theme() {
+    local t=""
+    [ -f "$THEME_FILE" ] && t="$(cat "$THEME_FILE" 2>/dev/null || true)"
+    if ! theme_exists "$t"; then
+        t="$DEFAULT_THEME"
+        theme_exists "$t" || t="$(list_themes | head -n1)"
+    fi
+    printf '%s\n' "$t"
+}
+
+load_theme() {
+    local slug="$1"
+    theme_exists "$slug" || die "tema '$slug' não encontrado (veja: rice-theme list)"
+    # shellcheck disable=SC1090
+    source "$THEMES_DIR/$slug/theme.env"
+    : "${NAME:=$slug}"
+}
+
+wallpaper_files() {
+    local dir="$THEMES_DIR/$1/wallpapers"
+    [ -d "$dir" ] || return 0
+    find "$dir" -maxdepth 1 -type f \
+        \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.gif' \) \
+        -print0 | sort -z
+}
+
+# Escolhe o wallpaper conforme o modo:
+#   switch  -> se o último wallpaper for deste tema, avança; senão usa o primeiro
+#   restore -> mantém o último wallpaper salvo (ou o primeiro)
+#   next    -> próximo wallpaper do tema atual
+#   random  -> wallpaper aleatório do tema atual
+choose_wallpaper() {
+    local slug="$1" mode="$2"
+    local -a walls=()
+    mapfile -d '' -t walls < <(wallpaper_files "$slug")
+    ((${#walls[@]})) || return 0
+
+    local last="" i
+    [ -f "$WALLPAPER_FILE" ] && last="$(cat "$WALLPAPER_FILE" 2>/dev/null || true)"
+
+    find_index() {
+        local j
+        for j in "${!walls[@]}"; do
+            [ "${walls[$j]}" = "$last" ] && { echo "$j"; return 0; }
+        done
+        echo "-1"
+    }
+    local idx
+    idx="$(find_index)"
+    local n="${#walls[@]}"
+
+    case "$mode" in
+        restore)
+            if (( idx >= 0 )); then printf '%s\n' "${walls[$idx]}"
+            else printf '%s\n' "${walls[0]}"; fi
+            ;;
+        switch)
+            # só considera "mesmo tema" se o wallpaper salvo estiver dentro dele
+            if (( idx >= 0 )) && [[ "$last" == "$THEMES_DIR/$slug/wallpapers/"* ]]; then
+                printf '%s\n' "${walls[$(((idx + 1) % n))]}"
+            else
+                printf '%s\n' "${walls[0]}"
+            fi
+            ;;
+        next)
+            if (( idx >= 0 )); then printf '%s\n' "${walls[$(((idx + 1) % n))]}"
+            else printf '%s\n' "${walls[0]}"; fi
+            ;;
+        random)
+            if (( n == 1 )); then
+                printf '%s\n' "${walls[0]}"
+            else
+                local r
+                while :; do
+                    r=$((RANDOM % n))
+                    (( r != idx )) && break
+                done
+                printf '%s\n' "${walls[$r]}"
+            fi
+            ;;
+        *)
+            printf '%s\n' "${walls[0]}"
+            ;;
+    esac
+}
+
+set_wallpaper() {
+    local wall="$1"
+    [ -n "$wall" ] && [ -f "$wall" ] || return 0
+    if command -v feh >/dev/null 2>&1; then
+        feh --no-fehbg --bg-fill "$wall" >/dev/null 2>&1 || true
+    elif command -v xwallpaper >/dev/null 2>&1; then
+        xwallpaper --zoom "$wall" >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$wall" > "$WALLPAPER_FILE"
+}
+
+# ------------------------------------------------------------
+#  Geração dos arquivos de tema
+# ------------------------------------------------------------
+render_polybar() {
+    cat > "$REPO/polybar/colors.ini" <<EOF
+; Gerado automaticamente por rice-theme — tema: $NAME
+; Não edite à mão: altere $THEMES_DIR/$SLUG/theme.env
+[colors]
+background = $BG
+background-alt = $SURFACE
+surface = $SURFACE
+foreground = $FG
+muted = $MUTED
+accent = $ACCENT
+accent2 = $ACCENT2
+alert = $ALERT
+urgent = $URGENT
+transparent = #00000000
+EOF
+}
+
+render_i3() {
+    cat > "$REPO/i3/colors.conf" <<EOF
+# Gerado automaticamente por rice-theme — tema: $NAME
+# Não edite à mão: altere $THEMES_DIR/$SLUG/theme.env
+client.focused          $ACCENT $SURFACE $FG $ACCENT $ACCENT
+client.focused_inactive $SURFACE $BG $MUTED $SURFACE $SURFACE
+client.unfocused        $SURFACE $BG $MUTED $SURFACE $SURFACE
+client.urgent           $ALERT $ALERT $BG $ALERT $ALERT
+client.placeholder      $SURFACE $BG $FG $SURFACE $SURFACE
+client.background       $BG
+EOF
+}
+
+render_rofi() {
+    cat > "$REPO/rofi/colors.rasi" <<EOF
+/* Gerado automaticamente por rice-theme — tema: $NAME */
+* {
+    bg: $BG;
+    bg-alt: $SURFACE;
+    fg: $FG;
+    muted: $MUTED;
+    accent: $ACCENT;
+    accent2: $ACCENT2;
+    alert: $ALERT;
+    urgent: $URGENT;
+}
+EOF
+}
+
+render_alacritty() {
+    cat > "$REPO/alacritty/alacritty.toml" <<EOF
+# Gerado automaticamente por rice-theme — tema: $NAME
+# Não edite à mão: altere $THEMES_DIR/$SLUG/theme.env
+
+[env]
+TERM = "xterm-256color"
+
+[font]
+size = 14.0
+
+[font.normal]
+family = "JetBrainsMono Nerd Font"
+style = "Regular"
+
+[window]
+opacity = 0.92
+
+[colors.primary]
+background = '$BG'
+foreground = '$FG'
+
+[colors.cursor]
+text = '$BG'
+cursor = '$FG'
+
+[colors.selection]
+text = '$BG'
+background = '$ACCENT'
+
+[colors.normal]
+black = '$BLACK'
+red = '$RED'
+green = '$GREEN'
+yellow = '$YELLOW'
+blue = '$BLUE'
+magenta = '$MAGENTA'
+cyan = '$CYAN'
+white = '$WHITE'
+
+[colors.bright]
+black = '$BRIGHT_BLACK'
+red = '$BRIGHT_RED'
+green = '$BRIGHT_GREEN'
+yellow = '$BRIGHT_YELLOW'
+blue = '$BRIGHT_BLUE'
+magenta = '$BRIGHT_MAGENTA'
+cyan = '$BRIGHT_CYAN'
+white = '$BRIGHT_WHITE'
+EOF
+}
+
+render_all() {
+    render_polybar
+    render_i3
+    render_rofi
+    render_alacritty
+}
+
+reload_ui() {
+    # recarrega bordas/cores do i3 (inclui o colors.conf)
+    if command -v i3-msg >/dev/null 2>&1 && pgrep -x i3 >/dev/null 2>&1; then
+        i3-msg -q reload >/dev/null 2>&1 || true
+    fi
+    # reinicia o polybar para ler o novo colors.ini
+    if [ -x "$REPO/polybar/launch.sh" ]; then
+        "$REPO/polybar/launch.sh" >/dev/null 2>&1 || true
+    fi
+}
+
+apply_theme() {
+    local slug="$1" mode="${2:-switch}"
+    SLUG="$slug"
+    load_theme "$slug"
+
+    local wall
+    wall="$(choose_wallpaper "$slug" "$mode")"
+
+    render_all
+    [ -n "$wall" ] && set_wallpaper "$wall"
+
+    printf '%s\n' "$slug" > "$THEME_FILE"
+
+    if [ "$mode" != "restore" ]; then
+        reload_ui
+    fi
+}
+
+usage() {
+    cat <<EOF
+Uso: rice-theme <comando> [args]
+
+  apply <tema>            aplica o tema e troca o wallpaper (próximo do tema)
+  restore                 restaura o último tema/wallpaper (usado no login)
+  next                    próximo wallpaper do tema atual
+  random                  wallpaper aleatório do tema atual
+  set-wallpaper <arquivo> define um wallpaper específico
+  list                    lista os temas disponíveis
+  current                 mostra o tema atual
+
+Temas em: $THEMES_DIR/<tema>/theme.env
+Wallpapers em: $THEMES_DIR/<tema>/wallpapers/
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    apply|use|set)
+        [ -n "${2:-}" ] || die "informe o tema: rice-theme apply <tema>"
+        apply_theme "$2" "switch"
+        ;;
+    restore)
+        apply_theme "$(current_theme)" "restore"
+        ;;
+    next)
+        slug="$(current_theme)"
+        wall="$(choose_wallpaper "$slug" next)"
+        set_wallpaper "$wall"
+        ;;
+    random)
+        slug="$(current_theme)"
+        wall="$(choose_wallpaper "$slug" random)"
+        set_wallpaper "$wall"
+        ;;
+    set-wallpaper)
+        [ -n "${2:-}" ] || die "informe o caminho do wallpaper"
+        [ -f "$2" ] || die "arquivo não encontrado: $2"
+        set_wallpaper "$(readlink -f "$2")"
+        ;;
+    list)
+        list_themes
+        ;;
+    current)
+        current_theme
+        ;;
+    ""|-h|--help|help)
+        usage
+        ;;
+    *)
+        die "comando desconhecido: $cmd (use --help)"
+        ;;
+esac

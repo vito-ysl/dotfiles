@@ -1,0 +1,62 @@
+@import "colors.rasi"
+
+* {
+    font: "JetBrainsMono Nerd Font 11";
+    background-color: transparent;
+    text-color: @fg;
+}
+
+window {
+    width: 540px;
+    background-color: @bg;
+    border: 2px solid;
+    border-color: @bg-alt;
+    border-radius: 14px;
+    padding: 14px;
+}
+
+mainbox {
+    children: [ inputbar, listview ];
+    spacing: 10px;
+}
+
+inputbar {
+    children: [ prompt, entry ];
+    background-color: @bg-alt;
+    border-radius: 8px;
+    padding: 8px 12px;
+    spacing: 8px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    placeholder: "Escolha um tema...";
+    text-color: @fg;
+}
+
+listview {
+    lines: 12;
+    columns: 1;
+    spacing: 6px;
+    scrollbar: false;
+    fixed-height: false;
+}
+
+element {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background-color: transparent;
+    text-color: @fg;
+}
+
+element selected {
+    background-color: @bg-alt;
+}
+
+element-text {
+    vertical-align: 0.5;
+    text-color: inherit;
+}

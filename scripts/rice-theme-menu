@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# ============================================================
+#  rice-theme-menu — seletor de tema/wallpaper via rofi
+#  Atalho: $mod+Shift+w
+# ============================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+THEMES_DIR="$REPO/themes"
+THEME_BIN="$SCRIPT_DIR/rice-theme"
+ROFI_THEME="$REPO/rofi/theme-menu.rasi"
+
+command -v rofi >/dev/null 2>&1 || { echo "rofi não encontrado" >&2; exit 1; }
+
+current="$("$THEME_BIN" current)"
+
+labels=()
+actions=()
+selected=0
+
+for slug in $("$THEME_BIN" list); do
+    # shellcheck disable=SC1090
+    source "$THEMES_DIR/$slug/theme.env"
+    NAME="${NAME:-$slug}"
+
+    row="<span foreground='$ACCENT'>●</span> <span foreground='$ACCENT2'>●</span> <span foreground='$ALERT'>●</span> <span foreground='$URGENT'>●</span>  <b>$NAME</b>"
+    if [ "$slug" = "$current" ]; then
+        row="$row  <span foreground='$MUTED'>(atual)</span>"
+        selected=${#labels[@]}
+    fi
+    labels+=("$row")
+    actions+=("theme:$slug")
+done
+
+# cores do tema atual paras as opções extras
+# shellcheck disable=SC1090
+source "$THEMES_DIR/$current/theme.env"
+NAME="${NAME:-$current}"
+
+labels+=("<span foreground='$ACCENT'>󰸉</span>  <span foreground='$FG'>Próximo wallpaper</span>  <span foreground='$MUTED'>($NAME)</span>")
+actions+=("next")
+
+labels+=("<span foreground='$ACCENT'>󰸉</span>  <span foreground='$FG'>Wallpaper aleatório</span>")
+actions+=("random")
+
+labels+=("<span foreground='$ACCENT2'>󰉋</span>  <span foreground='$FG'>Abrir pasta de wallpapers do tema atual</span>")
+actions+=("open")
+
+choice="$(printf '%s\n' "${labels[@]}" | rofi -dmenu -i -markup-rows -no-custom \
+    -p "Tema" -theme "$ROFI_THEME" -selected-row "$selected" 2>/dev/null || true)"
+[ -n "$choice" ] || exit 0
+
+action=""
+for i in "${!labels[@]}"; do
+    if [ "${labels[$i]}" = "$choice" ]; then
+        action="${actions[$i]}"
+        break
+    fi
+done
+[ -n "$action" ] || exit 0
+
+case "$action" in
+    theme:*)
+        "$THEME_BIN" apply "${action#theme:}"
+        ;;
+    next)
+        "$THEME_BIN" next
+        ;;
+    random)
+        "$THEME_BIN" random
+        ;;
+    open)
+        mkdir -p "$THEMES_DIR/$current/wallpapers"
+        (pcmanfm "$THEMES_DIR/$current/wallpapers" >/dev/null 2>&1 &)
+        ;;
+esac

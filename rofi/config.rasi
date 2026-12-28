@@ -1,0 +1,84 @@
+@import "colors.rasi"
+
+configuration {
+    modi: "drun,run";
+    show-icons: true;
+    display-drun: "Apps";
+    display-run: "Comandos";
+    drun-display-format: "{name}";
+    font: "JetBrainsMono Nerd Font 11";
+    terminal: "alacritty";
+}
+
+* {
+    font: "JetBrainsMono Nerd Font 11";
+    background-color: transparent;
+    text-color: @fg;
+}
+
+window {
+    width: 560px;
+    background-color: @bg;
+    border: 2px solid;
+    border-color: @bg-alt;
+    border-radius: 14px;
+    padding: 14px;
+}
+
+mainbox {
+    children: [ inputbar, message, listview ];
+    spacing: 10px;
+}
+
+inputbar {
+    children: [ prompt, entry ];
+    background-color: @bg-alt;
+    border-radius: 8px;
+    padding: 8px 12px;
+    spacing: 8px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    placeholder: "Buscar aplicativos...";
+    text-color: @fg;
+}
+
+message {
+    background-color: @alert;
+    text-color: @bg;
+    border-radius: 8px;
+    padding: 6px 10px;
+}
+
+listview {
+    lines: 8;
+    columns: 1;
+    spacing: 4px;
+    scrollbar: false;
+    fixed-height: false;
+}
+
+element {
+    padding: 6px 8px;
+    border-radius: 8px;
+    background-color: transparent;
+    text-color: @fg;
+}
+
+element selected {
+    background-color: @bg-alt;
+    text-color: @accent;
+}
+
+element-icon {
+    size: 1.5em;
+}
+
+element-text {
+    vertical-align: 0.5;
+    text-color: inherit;
+}
