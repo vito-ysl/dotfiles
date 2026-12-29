@@ -161,6 +161,9 @@ bindsym $mod+Control+Down resize grow height 10 px
 # Polybar (substitui i3status)
 exec_always --no-startup-id $HOME/.config/polybar/launch.sh
 
+# Picom (compositor: fade suave, transparência, blur, sombras)
+exec_always --no-startup-id sh -c 'pkill -x picom 2>/dev/null; sleep 0.2; picom -b --config "$HOME/.config/picom/picom.conf"'
+
 exec --no-startup-id xset s off       # Desativa screensaver
 exec --no-startup-id xset -dpms       # Desativa DPMS
 exec --no-startup-id xset s noblank   # Não deixa a tela apagar
